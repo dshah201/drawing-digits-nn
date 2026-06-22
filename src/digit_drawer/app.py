@@ -1,0 +1,213 @@
+"""Pygame interface for drawing and classifying handwritten digits."""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+
+from digit_drawer.model import DEFAULT_MODEL_PATH, load_model, train_model
+from digit_drawer.preprocessing import preprocess_canvas
+
+WINDOW_SIZE = (900, 680)
+CANVAS_RECT = (40, 80, 560, 560)
+
+BACKGROUND = (14, 18, 27)
+PANEL = (25, 31, 44)
+CANVAS = (0, 0, 0)
+TEXT = (235, 239, 247)
+MUTED = (145, 155, 176)
+ACCENT = (91, 141, 239)
+SUCCESS = (74, 222, 128)
+STROKE = (255, 255, 255)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Draw digits and classify them.")
+    parser.add_argument("--model-path", type=Path, default=DEFAULT_MODEL_PATH)
+    parser.add_argument(
+        "--train-if-missing",
+        action="store_true",
+        help="Train a model automatically if no saved model exists.",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    if not args.model_path.exists():
+        if not args.train_if_missing:
+            raise SystemExit(
+                f"No trained model found at {args.model_path}.\n"
+                "Run `train-digit-model` first, or launch with --train-if-missing."
+            )
+        print("No saved model found. Training one now...")
+        model, _ = train_model(model_path=args.model_path)
+    else:
+        model = load_model(args.model_path)
+
+    run_app(model)
+
+
+def run_app(model: object) -> None:
+    import pygame
+
+    pygame.init()
+    pygame.display.set_caption("Draw-a-Digit Neural Network")
+    screen = pygame.display.set_mode(WINDOW_SIZE)
+    clock = pygame.time.Clock()
+
+    title_font = pygame.font.Font(None, 40)
+    heading_font = pygame.font.Font(None, 64)
+    body_font = pygame.font.Font(None, 25)
+    small_font = pygame.font.Font(None, 21)
+
+    canvas = pygame.Surface((CANVAS_RECT[2], CANVAS_RECT[3]))
+    canvas.fill(CANVAS)
+    prediction: np.ndarray | None = None
+    previous_position: tuple[int, int] | None = None
+    drawing = False
+
+    predict_button = pygame.Rect(630, 570, 110, 46)
+    clear_button = pygame.Rect(755, 570, 105, 46)
+
+    def clear() -> None:
+        nonlocal prediction
+        canvas.fill(CANVAS)
+        prediction = None
+
+    def predict() -> None:
+        nonlocal prediction
+        pixels = pygame.surfarray.array3d(canvas).transpose(1, 0, 2)
+        model_input = preprocess_canvas(pixels)
+        if not model_input.any():
+            prediction = None
+            return
+        prediction = np.asarray(model.predict(model_input, verbose=0)[0])
+
+    running = True
+    while running:
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+            elif event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_ESCAPE:
+                    running = False
+                elif event.key in (pygame.K_c, pygame.K_BACKSPACE):
+                    clear()
+                elif event.key in (pygame.K_RETURN, pygame.K_SPACE):
+                    predict()
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if predict_button.collidepoint(event.pos):
+                    predict()
+                elif clear_button.collidepoint(event.pos):
+                    clear()
+                elif _inside_canvas(event.pos):
+                    drawing = True
+                    previous_position = _canvas_position(event.pos)
+                    pygame.draw.circle(canvas, STROKE, previous_position, 18)
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                drawing = False
+                previous_position = None
+            elif event.type == pygame.MOUSEMOTION and drawing and _inside_canvas(event.pos):
+                current_position = _canvas_position(event.pos)
+                if previous_position is not None:
+                    pygame.draw.line(
+                        canvas,
+                        STROKE,
+                        previous_position,
+                        current_position,
+                        width=36,
+                    )
+                pygame.draw.circle(canvas, STROKE, current_position, 18)
+                previous_position = current_position
+
+        screen.fill(BACKGROUND)
+        screen.blit(title_font.render("Draw-a-Digit", True, TEXT), (40, 25))
+        screen.blit(body_font.render("Draw one digit from 0 to 9", True, MUTED), (630, 82))
+
+        pygame.draw.rect(screen, PANEL, (620, 120, 250, 420), border_radius=14)
+        screen.blit(canvas, CANVAS_RECT[:2])
+        pygame.draw.rect(screen, (58, 68, 88), CANVAS_RECT, width=2, border_radius=4)
+
+        _draw_results(
+            screen,
+            prediction,
+            heading_font=heading_font,
+            body_font=body_font,
+            small_font=small_font,
+        )
+        _draw_button(screen, predict_button, "Predict", body_font, ACCENT)
+        _draw_button(screen, clear_button, "Clear", body_font, (62, 72, 92))
+
+        hint = "Enter: predict   C: clear   Esc: quit"
+        screen.blit(small_font.render(hint, True, MUTED), (630, 635))
+
+        pygame.display.flip()
+        clock.tick(120)
+
+    pygame.quit()
+
+
+def _draw_results(
+    screen: object,
+    prediction: np.ndarray | None,
+    *,
+    heading_font: object,
+    body_font: object,
+    small_font: object,
+) -> None:
+    import pygame
+
+    if prediction is None:
+        message = body_font.render("Your prediction appears here", True, MUTED)
+        screen.blit(message, (642, 310))
+        return
+
+    winner = int(np.argmax(prediction))
+    confidence = float(prediction[winner])
+    screen.blit(heading_font.render(str(winner), True, SUCCESS), (650, 142))
+    confidence_label = body_font.render(f"{confidence:.1%} confidence", True, TEXT)
+    screen.blit(confidence_label, (710, 160))
+
+    for digit, probability in enumerate(prediction):
+        y = 230 + digit * 27
+        label = small_font.render(str(digit), True, TEXT)
+        screen.blit(label, (650, y))
+        pygame.draw.rect(screen, (47, 56, 74), (675, y + 3, 150, 12), border_radius=6)
+        bar_width = max(2, round(150 * float(probability)))
+        color = SUCCESS if digit == winner else ACCENT
+        pygame.draw.rect(screen, color, (675, y + 3, bar_width, 12), border_radius=6)
+        percent = small_font.render(f"{probability:.0%}", True, MUTED)
+        screen.blit(percent, (830, y - 1))
+
+
+def _draw_button(
+    screen: object,
+    rectangle: object,
+    label: str,
+    font: object,
+    color: tuple[int, int, int],
+) -> None:
+    import pygame
+
+    pygame.draw.rect(screen, color, rectangle, border_radius=8)
+    text = font.render(label, True, TEXT)
+    text_rectangle = text.get_rect(center=rectangle.center)
+    screen.blit(text, text_rectangle)
+
+
+def _inside_canvas(position: tuple[int, int]) -> bool:
+    x, y = position
+    left, top, width, height = CANVAS_RECT
+    return left <= x < left + width and top <= y < top + height
+
+
+def _canvas_position(position: tuple[int, int]) -> tuple[int, int]:
+    return position[0] - CANVAS_RECT[0], position[1] - CANVAS_RECT[1]
+
+
+if __name__ == "__main__":
+    main()
+
