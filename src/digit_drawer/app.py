@@ -7,10 +7,11 @@ from pathlib import Path
 
 import numpy as np
 
+from digit_drawer.inference import PredictionInsight, explain_prediction
 from digit_drawer.model import DEFAULT_MODEL_PATH, load_model, train_model
 from digit_drawer.preprocessing import preprocess_canvas
 
-WINDOW_SIZE = (900, 680)
+WINDOW_SIZE = (1080, 680)
 CANVAS_RECT = (40, 80, 560, 560)
 
 BACKGROUND = (14, 18, 27)
@@ -65,26 +66,26 @@ def run_app(model: object) -> None:
 
     canvas = pygame.Surface((CANVAS_RECT[2], CANVAS_RECT[3]))
     canvas.fill(CANVAS)
-    prediction: np.ndarray | None = None
+    insight: PredictionInsight | None = None
     previous_position: tuple[int, int] | None = None
     drawing = False
 
-    predict_button = pygame.Rect(630, 570, 110, 46)
-    clear_button = pygame.Rect(755, 570, 105, 46)
+    predict_button = pygame.Rect(650, 580, 170, 42)
+    clear_button = pygame.Rect(835, 580, 170, 42)
 
     def clear() -> None:
-        nonlocal prediction
+        nonlocal insight
         canvas.fill(CANVAS)
-        prediction = None
+        insight = None
 
     def predict() -> None:
-        nonlocal prediction
+        nonlocal insight
         pixels = pygame.surfarray.array3d(canvas).transpose(1, 0, 2)
         model_input = preprocess_canvas(pixels)
         if not model_input.any():
-            prediction = None
+            insight = None
             return
-        prediction = np.asarray(model.predict(model_input, verbose=0)[0])
+        insight = explain_prediction(model, model_input)
 
     running = True
     while running:
@@ -125,15 +126,17 @@ def run_app(model: object) -> None:
 
         screen.fill(BACKGROUND)
         screen.blit(title_font.render("Draw-a-Digit", True, TEXT), (40, 25))
-        screen.blit(body_font.render("Draw one digit from 0 to 9", True, MUTED), (630, 82))
+        screen.blit(body_font.render("Prediction Lab", True, TEXT), (640, 30))
+        subtitle = "Confidence, ambiguity, and pixel-level saliency"
+        screen.blit(small_font.render(subtitle, True, MUTED), (640, 58))
 
-        pygame.draw.rect(screen, PANEL, (620, 120, 250, 420), border_radius=14)
+        pygame.draw.rect(screen, PANEL, (620, 90, 420, 470), border_radius=14)
         screen.blit(canvas, CANVAS_RECT[:2])
         pygame.draw.rect(screen, (58, 68, 88), CANVAS_RECT, width=2, border_radius=4)
 
         _draw_results(
             screen,
-            prediction,
+            insight,
             heading_font=heading_font,
             body_font=body_font,
             small_font=small_font,
@@ -142,7 +145,7 @@ def run_app(model: object) -> None:
         _draw_button(screen, clear_button, "Clear", body_font, (62, 72, 92))
 
         hint = "Enter: predict   C: clear   Esc: quit"
-        screen.blit(small_font.render(hint, True, MUTED), (630, 635))
+        screen.blit(small_font.render(hint, True, MUTED), (650, 642))
 
         pygame.display.flip()
         clock.tick(120)
@@ -152,7 +155,7 @@ def run_app(model: object) -> None:
 
 def _draw_results(
     screen: object,
-    prediction: np.ndarray | None,
+    insight: PredictionInsight | None,
     *,
     heading_font: object,
     body_font: object,
@@ -160,27 +163,59 @@ def _draw_results(
 ) -> None:
     import pygame
 
-    if prediction is None:
+    if insight is None:
         message = body_font.render("Your prediction appears here", True, MUTED)
-        screen.blit(message, (642, 310))
+        screen.blit(message, (705, 310))
         return
 
-    winner = int(np.argmax(prediction))
-    confidence = float(prediction[winner])
-    screen.blit(heading_font.render(str(winner), True, SUCCESS), (650, 142))
-    confidence_label = body_font.render(f"{confidence:.1%} confidence", True, TEXT)
-    screen.blit(confidence_label, (710, 160))
+    status_color = (244, 190, 77) if insight.is_uncertain else SUCCESS
+    screen.blit(heading_font.render(str(insight.predicted_digit), True, status_color), (650, 105))
+    confidence_label = body_font.render(f"{insight.confidence:.1%} confidence", True, TEXT)
+    screen.blit(confidence_label, (710, 116))
+    status_label = small_font.render(insight.status, True, status_color)
+    screen.blit(status_label, (710, 143))
 
-    for digit, probability in enumerate(prediction):
-        y = 230 + digit * 27
+    _draw_explanation_images(screen, insight, small_font)
+
+    for digit, probability in enumerate(insight.probabilities):
+        y = 345 + digit * 20
         label = small_font.render(str(digit), True, TEXT)
         screen.blit(label, (650, y))
-        pygame.draw.rect(screen, (47, 56, 74), (675, y + 3, 150, 12), border_radius=6)
-        bar_width = max(2, round(150 * float(probability)))
-        color = SUCCESS if digit == winner else ACCENT
-        pygame.draw.rect(screen, color, (675, y + 3, bar_width, 12), border_radius=6)
+        pygame.draw.rect(screen, (47, 56, 74), (675, y + 3, 285, 11), border_radius=6)
+        bar_width = max(2, round(285 * float(probability)))
+        color = status_color if digit == insight.predicted_digit else ACCENT
+        pygame.draw.rect(screen, color, (675, y + 3, bar_width, 11), border_radius=6)
         percent = small_font.render(f"{probability:.0%}", True, MUTED)
-        screen.blit(percent, (830, y - 1))
+        screen.blit(percent, (970, y - 2))
+
+
+def _draw_explanation_images(
+    screen: object,
+    insight: PredictionInsight,
+    small_font: object,
+) -> None:
+    import pygame
+
+    input_pixels = np.repeat(insight.model_input[..., None], 3, axis=2)
+    input_surface = _array_to_surface(input_pixels)
+
+    saliency_rgb = np.zeros((*insight.saliency.shape, 3), dtype=np.float32)
+    saliency_rgb[..., 0] = insight.saliency
+    saliency_rgb[..., 1] = insight.saliency * 0.35
+    saliency_rgb[..., 2] = insight.model_input * 0.25
+    saliency_surface = _array_to_surface(saliency_rgb)
+
+    screen.blit(small_font.render("Model input", True, MUTED), (670, 184))
+    screen.blit(small_font.render("Influential pixels", True, MUTED), (840, 184))
+    screen.blit(pygame.transform.scale(input_surface, (112, 112)), (670, 207))
+    screen.blit(pygame.transform.scale(saliency_surface, (112, 112)), (840, 207))
+
+
+def _array_to_surface(image: np.ndarray) -> object:
+    import pygame
+
+    pixels = np.clip(image * 255, 0, 255).astype(np.uint8)
+    return pygame.surfarray.make_surface(pixels.transpose(1, 0, 2))
 
 
 def _draw_button(
@@ -210,4 +245,3 @@ def _canvas_position(position: tuple[int, int]) -> tuple[int, int]:
 
 if __name__ == "__main__":
     main()
-
